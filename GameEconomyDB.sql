@@ -1,6 +1,6 @@
 /* ============================================================================
    Veri Tabanı Yönetim Sistemleri Final Projesi
-   Oyun İçi Ekonomi ve Güvenli Takas Otomasyonu
+   İtemsatış Tarzı Oyun Pazarı ve Güvenli Takas Otomasyonu
    Hazırlayan: Aykut
 
    Kullanım: SSMS üzerinde tek seferde F5 (Execute) ile çalıştırılabilir.
@@ -29,11 +29,9 @@ DROP TABLE IF EXISTS Items
 DROP TABLE IF EXISTS Players
 GO
 
--- ============================================================================
 -- 2. TABLOLAR (3NF İLİŞKİSEL ŞEMA)
--- ============================================================================
 
--- 2.1 Oyuncular
+-- 2.1 Üyeler / Mağazalar
 CREATE TABLE Players
 (
     player_id    INT IDENTITY(1,1) PRIMARY KEY,
@@ -44,10 +42,12 @@ CREATE TABLE Players
 )
 GO
 
--- 2.2 Eşyalar
+-- 2.2 Oyun Ürünleri / Eşyalar / E-Pinler
 CREATE TABLE Items
 (
     item_id      INT IDENTITY(1,1) PRIMARY KEY,
+    game_name    NVARCHAR(40) NOT NULL,
+    category     NVARCHAR(30) NOT NULL,
     name         NVARCHAR(100) NOT NULL UNIQUE,
     rarity       NVARCHAR(20) NOT NULL,
     base_price   DECIMAL(10,2) NOT NULL,
@@ -55,7 +55,7 @@ CREATE TABLE Items
 )
 GO
 
--- 2.3 Oyuncu Envanteri (player_id + item_id birlikte tekil)
+-- 2.3 Üye Envanteri (player_id + item_id birlikte tekil)
 CREATE TABLE PlayerInventory
 (
     inventory_id INT IDENTITY(1,1) PRIMARY KEY,
@@ -75,6 +75,7 @@ CREATE TABLE MarketListings
     listing_id INT IDENTITY(1,1) PRIMARY KEY,
     seller_id  INT NOT NULL,
     item_id    INT NOT NULL,
+    title      NVARCHAR(120) NOT NULL,
     quantity   INT NOT NULL,
     unit_price DECIMAL(10,2) NOT NULL,
     status     NVARCHAR(20) NOT NULL DEFAULT N'ACTIVE',
@@ -144,12 +145,10 @@ CREATE TABLE AuditLogs
 )
 GO
 
--- ============================================================================
 -- 3. NON-CLUSTERED INDEX'LER (3 farklı tabloda)
--- ============================================================================
 CREATE NONCLUSTERED INDEX IX_MarketListings_Status
 ON MarketListings(status)
-INCLUDE (item_id, unit_price)
+INCLUDE (item_id, unit_price, title)
 GO
 
 CREATE NONCLUSTERED INDEX IX_PlayerInventory_Player
@@ -162,19 +161,17 @@ ON AuditLogs(severity)
 INCLUDE (table_name, action_type, record_id)
 GO
 
--- ============================================================================
 -- 4. VIEW'LAR
--- ============================================================================
 
--- 4.1 Oyuncuların altın + envanter tahmini toplam serveti
+-- 4.1 Üyelerin TL bakiyesi + envanter tahmini toplam serveti
 CREATE VIEW v_player_net_worth
 AS
 SELECT
-    p.player_id   AS [OYUNCU ID],
-    p.username    AS [KULLANICI ADI],
-    p.gold_balance AS [ALTIN BAKİYESİ],
-    SUM(pi.quantity * it.base_price) AS [ENVANTER DEĞERİ],
-    p.gold_balance + SUM(pi.quantity * it.base_price) AS [TOPLAM SERVET]
+    p.player_id    AS [ÜYE ID],
+    p.username     AS [MAĞAZA / ÜYE],
+    p.gold_balance AS [BAKİYE (TL)],
+    SUM(pi.quantity * it.base_price) AS [ENVANTER DEĞERİ (TL)],
+    p.gold_balance + SUM(pi.quantity * it.base_price) AS [TOPLAM SERVET (TL)]
 FROM Players AS p
 INNER JOIN PlayerInventory AS pi ON p.player_id = pi.player_id
 INNER JOIN Items           AS it ON pi.item_id  = it.item_id
@@ -197,9 +194,7 @@ FROM AuditLogs
 WHERE severity = N'HIGH' OR severity = N'SUSPICIOUS'
 GO
 
--- ============================================================================
 -- 5. TRIGGER'LAR
--- ============================================================================
 
 -- 5.1 Envantere negatif miktar girişini engelleyen trigger
 CREATE TRIGGER trg_inventory_non_negative
@@ -250,7 +245,7 @@ BEGIN
 END
 GO
 
--- 5.3 Oyuncu bakiyesi veya ban durumu değiştiğinde eski/yeni değeri AuditLogs'a yazar
+-- 5.3 Üye bakiyesi veya ban durumu değiştiğinde eski/yeni değeri AuditLogs'a yazar
 CREATE TRIGGER trg_players_audit
 ON Players
 AFTER UPDATE
@@ -264,8 +259,8 @@ BEGIN
         N'Players',
         N'GOLD_CHANGE',
         i.player_id,
-        N'gold=' + CAST(d.gold_balance AS NVARCHAR(20)),
-        N'gold=' + CAST(i.gold_balance AS NVARCHAR(20)),
+        N'bakiye=' + CAST(d.gold_balance AS NVARCHAR(20)),
+        N'bakiye=' + CAST(i.gold_balance AS NVARCHAR(20)),
         N'LOW'
     FROM inserted AS i
     INNER JOIN deleted AS d ON i.player_id = d.player_id
@@ -286,9 +281,7 @@ BEGIN
 END
 GO
 
--- ============================================================================
 -- 6. STORED PROCEDURE'LER (Transaction / ROLLBACK)
--- ============================================================================
 
 -- 6.1 Güvenli Pazar Satın Alma (%10 Komisyon + Hata/Yetersiz Bakiye ROLLBACK)
 CREATE PROCEDURE sp_buy_listing
@@ -340,7 +333,7 @@ BEGIN
 
     IF @is_tradeable = 0
     BEGIN
-        PRINT N'HATA: Bu eşya satışa/takasa kapalı.'
+        PRINT N'HATA: Bu ürün satışa/takasa kapalı.'
         RETURN
     END
 
@@ -361,11 +354,11 @@ BEGIN
 
     IF @buyer_gold IS NULL OR @buyer_ban = 1 OR @seller_ban = 1
     BEGIN
-        PRINT N'HATA: Oyuncu bulunamadı veya banlı.'
+        PRINT N'HATA: Üye bulunamadı veya hesap banlı.'
         RETURN
     END
 
-    -- %10 pazar komisyonu hesabı
+    -- %10 İtemsatış komisyonu hesabı
     DECLARE @toplam_tutar DECIMAL(10,2)
     DECLARE @komisyon     DECIMAL(10,2)
     DECLARE @satici_net   DECIMAL(10,2)
@@ -376,7 +369,7 @@ BEGIN
 
     BEGIN TRANSACTION
 
-    -- Alıcıdan tutarı düşmeyi dene, bakiye yetmezse ROLLBACK yap
+    -- Alıcıdan tutarı düşmeden önce bakiye kontrolü, yetmezse ROLLBACK
     IF @buyer_gold < @toplam_tutar
     BEGIN
         ROLLBACK TRANSACTION
@@ -398,7 +391,7 @@ BEGIN
     ELSE
         UPDATE MarketListings SET quantity = quantity - @buy_qty WHERE listing_id = @listing_id
 
-    -- Alıcının envanterine eşyayı ekle
+    -- Alıcının envanterine ürünü ekle
     IF EXISTS (SELECT * FROM PlayerInventory WHERE player_id = @buyer_id AND item_id = @item_id)
         UPDATE PlayerInventory
         SET quantity = quantity + @buy_qty, updated_at = SYSDATETIME()
@@ -409,7 +402,7 @@ BEGIN
 
     -- Ekonomi loguna kaydet
     INSERT INTO EconomyLogs (event_type, actor_id, target_id, item_id, quantity, amount, fee_amount, note)
-    VALUES (N'MARKET_BUY', @buyer_id, @seller_id, @item_id, @buy_qty, @toplam_tutar, @komisyon, N'Pazar satın alımı')
+    VALUES (N'MARKET_BUY', @buyer_id, @seller_id, @item_id, @buy_qty, @toplam_tutar, @komisyon, N'İlan satın alımı (%10 komisyon)')
 
     COMMIT TRANSACTION
     PRINT N'Satın alma işlemi başarıyla tamamlandı (COMMIT).'
@@ -448,7 +441,7 @@ BEGIN
 
     IF EXISTS (SELECT * FROM Players WHERE player_id IN (@sender_id, @receiver_id) AND is_banned = 1)
     BEGIN
-        PRINT N'HATA: Banlı oyuncu takas yapamaz.'
+        PRINT N'HATA: Banlı üye takas yapamaz.'
         RETURN
     END
 
@@ -458,7 +451,7 @@ BEGIN
         WHERE ti.trade_id = @trade_id AND it.is_tradeable = 0
     )
     BEGIN
-        PRINT N'HATA: Takasa kapalı eşya bulunuyor.'
+        PRINT N'HATA: Takasa kapalı ürün bulunuyor.'
         RETURN
     END
 
@@ -540,43 +533,52 @@ BEGIN
 END
 GO
 
--- ============================================================================
--- 7. ÖRNEK VERİLER
--- ============================================================================
-INSERT INTO Players (username, gold_balance, is_banned) VALUES (N'DragonSlayer', 5000.00, 0)  -- id = 1
-INSERT INTO Players (username, gold_balance, is_banned) VALUES (N'ShadowRogue',  1500.00, 0)  -- id = 2
-INSERT INTO Players (username, gold_balance, is_banned) VALUES (N'MerchantKing', 20000.00, 0) -- id = 3
-INSERT INTO Players (username, gold_balance, is_banned) VALUES (N'BrokeNoob',    50.00, 0)    -- id = 4
+-- 7. ÖRNEK VERİLER (İtemsatış Senaryosu)
+INSERT INTO Players (username, gold_balance, is_banned) VALUES (N'AykutStore',     5000.00, 0)  -- id = 1
+INSERT INTO Players (username, gold_balance, is_banned) VALUES (N'ProValorantTR',  2500.00, 0)  -- id = 2
+INSERT INTO Players (username, gold_balance, is_banned) VALUES (N'CS2SkinPazari',  20000.00, 0) -- id = 3
+INSERT INTO Players (username, gold_balance, is_banned) VALUES (N'YeniOyuncu',     50.00, 0)    -- id = 4
 
-INSERT INTO Items (name, rarity, base_price, is_tradeable) VALUES (N'Demir Kılıç',      N'COMMON',    100.00,  1) -- id = 1
-INSERT INTO Items (name, rarity, base_price, is_tradeable) VALUES (N'Ejderha Zırhı',    N'EPIC',      1000.00, 1) -- id = 2
-INSERT INTO Items (name, rarity, base_price, is_tradeable) VALUES (N'Efsanevi Asa',     N'LEGENDARY', 2500.00, 1) -- id = 3
-INSERT INTO Items (name, rarity, base_price, is_tradeable) VALUES (N'Ruh Bağlı Tılsım', N'RARE',      500.00,  0) -- id = 4
+INSERT INTO Items (game_name, category, name, rarity, base_price, is_tradeable)
+VALUES (N'Valorant',          N'E-Pin', N'1450 Valorant VP',         N'COMMON',    400.00,  1) -- id = 1
+INSERT INTO Items (game_name, category, name, rarity, base_price, is_tradeable)
+VALUES (N'CS2',               N'Skin',  N'Karambit Doppler',         N'LEGENDARY', 1500.00, 1) -- id = 2
+INSERT INTO Items (game_name, category, name, rarity, base_price, is_tradeable)
+VALUES (N'Metin2',            N'İtem',  N'Dolunay Kılıcı +9',        N'EPIC',      850.00,  1) -- id = 3
+INSERT INTO Items (game_name, category, name, rarity, base_price, is_tradeable)
+VALUES (N'Knight Online',     N'İtem',  N'Raptor +8',                N'EPIC',      1200.00, 1) -- id = 4
+INSERT INTO Items (game_name, category, name, rarity, base_price, is_tradeable)
+VALUES (N'League of Legends', N'E-Pin', N'1780 LoL RP',              N'RARE',      350.00,  1) -- id = 5
+INSERT INTO Items (game_name, category, name, rarity, base_price, is_tradeable)
+VALUES (N'Valorant',          N'Özel',  N'Turnuva Şampiyon Rozeti',  N'LEGENDARY', 500.00,  0) -- id = 6
 
-INSERT INTO PlayerInventory (player_id, item_id, quantity) VALUES (1, 1, 5)  -- DragonSlayer: 5x Demir Kılıç
-INSERT INTO PlayerInventory (player_id, item_id, quantity) VALUES (1, 2, 1)  -- DragonSlayer: 1x Ejderha Zırhı
-INSERT INTO PlayerInventory (player_id, item_id, quantity) VALUES (2, 3, 1)  -- ShadowRogue:  1x Efsanevi Asa
-INSERT INTO PlayerInventory (player_id, item_id, quantity) VALUES (2, 1, 2)  -- ShadowRogue:  2x Demir Kılıç
-INSERT INTO PlayerInventory (player_id, item_id, quantity) VALUES (3, 1, 10) -- MerchantKing: 10x Demir Kılıç
-INSERT INTO PlayerInventory (player_id, item_id, quantity) VALUES (4, 1, 1)  -- BrokeNoob:    1x Demir Kılıç
+INSERT INTO PlayerInventory (player_id, item_id, quantity) VALUES (1, 1, 5)  -- AykutStore:    5x 1450 Valorant VP
+INSERT INTO PlayerInventory (player_id, item_id, quantity) VALUES (1, 5, 2)  -- AykutStore:    2x 1780 LoL RP
+INSERT INTO PlayerInventory (player_id, item_id, quantity) VALUES (2, 3, 1)  -- ProValorantTR: 1x Dolunay Kılıcı +9
+INSERT INTO PlayerInventory (player_id, item_id, quantity) VALUES (2, 1, 3)  -- ProValorantTR: 3x 1450 Valorant VP
+INSERT INTO PlayerInventory (player_id, item_id, quantity) VALUES (3, 2, 2)  -- CS2SkinPazari: 2x Karambit Doppler
+INSERT INTO PlayerInventory (player_id, item_id, quantity) VALUES (3, 4, 2)  -- CS2SkinPazari: 2x Raptor +8
+INSERT INTO PlayerInventory (player_id, item_id, quantity) VALUES (4, 5, 1)  -- YeniOyuncu:    1x 1780 LoL RP
 
--- Normal fiyatlı aktif ilan (listing_id = 1)
-INSERT INTO MarketListings (seller_id, item_id, quantity, unit_price, status)
-VALUES (3, 2, 2, 1000.00, N'ACTIVE')
+-- Başlangıç aktif ilanları
+INSERT INTO MarketListings (seller_id, item_id, title, quantity, unit_price, status)
+VALUES (3, 2, N'CS2 Factory New Karambit Doppler Anında Teslim', 2, 1500.00, N'ACTIVE') -- listing_id = 1
+INSERT INTO MarketListings (seller_id, item_id, title, quantity, unit_price, status)
+VALUES (2, 1, N'Valorant 1450 VP TR Kod Hızlı Teslimat', 4, 410.00, N'ACTIVE')          -- listing_id = 2
+INSERT INTO MarketListings (seller_id, item_id, title, quantity, unit_price, status)
+VALUES (3, 4, N'Knight Online Felis +8 Raptor Temiz', 2, 1250.00, N'ACTIVE')            -- listing_id = 3
 GO
 
--- ============================================================================
 -- 8. TEST SENARYOLARI
--- ============================================================================
 
--- TEST 1: Başarılı pazar alımı (%10 komisyon = 100, satıcıya net 900)
+-- TEST 1: Başarılı pazar alımı (%10 komisyon = 150, satıcıya net 1350 TL)
 EXEC sp_buy_listing 1, 1, 1
 SELECT player_id, username, gold_balance FROM Players WHERE player_id IN (1, 3)
-SELECT listing_id, quantity, status FROM MarketListings WHERE listing_id = 1
+SELECT listing_id, title, quantity, status FROM MarketListings WHERE listing_id = 1
 SELECT * FROM EconomyLogs
 GO
 
--- TEST 2: Yetersiz bakiye (BrokeNoob 50 altın ile 1000 altınlık ilanı alamaz -> ROLLBACK)
+-- TEST 2: Yetersiz bakiye (YeniOyuncu 50 TL ile 1500 TL ilanı alamaz -> ROLLBACK)
 EXEC sp_buy_listing 4, 1, 1
 SELECT player_id, username, gold_balance FROM Players WHERE player_id IN (3, 4)
 SELECT listing_id, quantity, status FROM MarketListings WHERE listing_id = 1
@@ -586,14 +588,14 @@ GO
 EXEC sp_buy_listing 3, 1, 1
 GO
 
--- TEST 4: Başarılı karşılıklı takas (DragonSlayer 2x Demir Kılıç <-> ShadowRogue 1x Efsanevi Asa)
+-- TEST 4: Başarılı karşılıklı takas (AykutStore 2x Valorant VP <-> ProValorantTR 1x Dolunay Kılıcı +9)
 INSERT INTO Trades (sender_id, receiver_id, status) VALUES (1, 2, N'PENDING') -- trade_id = 1
 INSERT INTO TradeItems (trade_id, player_id, item_id, quantity) VALUES (1, 1, 1, 2)
 INSERT INTO TradeItems (trade_id, player_id, item_id, quantity) VALUES (1, 2, 3, 1)
 
 EXEC sp_execute_trade 1
 SELECT * FROM Trades WHERE trade_id = 1
-SELECT p.username, it.name, pi.quantity
+SELECT p.username, it.game_name, it.name, pi.quantity
 FROM PlayerInventory AS pi
 INNER JOIN Players AS p  ON pi.player_id = p.player_id
 INNER JOIN Items   AS it ON pi.item_id   = it.item_id
@@ -617,8 +619,10 @@ SELECT player_id, item_id, quantity FROM PlayerInventory WHERE player_id = 1 AND
 GO
 
 -- TEST 7: Fiyat anomalisi (8x -> HIGH, 0.05x -> SUSPICIOUS) ve ban audit testi
-INSERT INTO MarketListings (seller_id, item_id, quantity, unit_price, status) VALUES (1, 1, 1, 800.00, N'ACTIVE')
-INSERT INTO MarketListings (seller_id, item_id, quantity, unit_price, status) VALUES (1, 2, 1, 50.00, N'ACTIVE')
+INSERT INTO MarketListings (seller_id, item_id, title, quantity, unit_price, status)
+VALUES (1, 1, N'Aşırı Pahalı Şüpheli VP İlanı', 1, 3200.00, N'ACTIVE')
+INSERT INTO MarketListings (seller_id, item_id, title, quantity, unit_price, status)
+VALUES (1, 2, N'Çok Ucuz Şüpheli Karambit İlanı', 1, 75.00, N'ACTIVE')
 UPDATE Players SET is_banned = 1 WHERE player_id = 4
 SELECT * FROM AuditLogs
 GO
