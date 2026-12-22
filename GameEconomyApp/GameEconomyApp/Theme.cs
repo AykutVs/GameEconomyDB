@@ -382,6 +382,7 @@ namespace GameEconomyApp
         public RoundedButton()
         {
             CornerRadius = 8;
+            UseMnemonic = false;
             BaseColor = Theme.Primary;
             HoverColor = Theme.Lighten(Theme.Primary, 0.12);
             PressColor = Theme.Darken(Theme.Primary, 0.15);
